@@ -8,7 +8,7 @@ import {
   needsScore, skipScore, coursesForSemester,
   isClassOff, isClassCancelled, cancelClass, uncancelClass, addOffDay, removeOffDay,
 } from '../data/study.js';
-import { courseGrade, gradingOf, gpaOf, fmtPct, fmtGpa, DEFAULT_GPA_SCALE } from '../core/grades.js';
+import { courseGrade, gradingOf, gpaOf, pendingGradeItems, gpaScoreNeeded, fmtPct, fmtGpa, DEFAULT_GPA_SCALE } from '../core/grades.js';
 import { openCourse, scoreTask } from './course.js';
 import { getDecks, dueCards, totalDue, reviewStreak, addDeck, getGoal, setGoal, reviewedToday, deckMastery, isCramming } from '../data/decks.js';
 import { getArchive } from '../data/db.js';
@@ -293,11 +293,13 @@ async function gpaSummary(s, profile) {
   const past = gpaOf(earlier, prefs.scale);
   const pg = Number(prefs.priorGpa);
   const pc = Number(prefs.priorCredits);
-  const priorPts = pg >= 0 && pc > 0 ? pg * pc : 0;
-  const priorCr = pg >= 0 && pc > 0 ? pc : 0;
+  const validPrior = prefs.priorGpa !== '' && Number.isFinite(pg) && Number.isFinite(pc) && pg >= 0 && pc > 0;
+  const priorPts = validPrior ? pg * pc : 0;
+  const priorCr = validPrior ? pc : 0;
   const allCr = now.credits + past.credits + priorCr;
   return {
     term: now,
+    history: { points: past.points + priorPts, credits: past.credits + priorCr },
     overall: { gpa: allCr ? (now.points + past.points + priorPts) / allCr : null, credits: allCr },
   };
 }
@@ -311,6 +313,10 @@ async function gradesHTML(s, profile) {
       <div><p class="gpa-card__num">${fmtGpa(term.gpa)}</p><p class="muted">this semester${term.credits ? ` · ${term.credits} credits` : ''}</p></div>
       <div><p class="gpa-card__num">${fmtGpa(overall.gpa)}</p><p class="muted">overall${overall.credits ? ` · ${overall.credits} credits` : ''}</p></div>
       <button type="button" class="btn-plain" data-gpa-settings>GPA settings</button>
+    </section>
+    <section class="card"><h2 class="card__title">What GPA do I need?</h2>
+      <p class="card__hint">Choose remaining assignments across courses and find the scores needed for a target semester or overall GPA.</p>
+      <button type="button" class="btn-sketch" data-gpa-plan>plan a target GPA</button>
     </section>
     ${waiting.length ? `
     <section class="card">
@@ -338,6 +344,50 @@ async function gradesHTML(s, profile) {
       <button type="button" class="btn-sketch btn-sketch--go" data-setup>set up a course</button>
     </section>`}
     <p class="card__hint">Tap a course to add scores, set how it’s graded, and see what you need on the final.</p>`;
+}
+
+async function openGpaPlan() {
+  const s = getStudy();
+  const profile = await getProfile();
+  const prefs = gpaPrefs(profile);
+  const { history } = await gpaSummary(s, profile);
+  const courses = s.courses.filter(c => !gradingOf(c).passFail);
+  const eligible = courses.filter(c => pendingGradeItems(c).length);
+  const html = `
+    <div class="grid-2">
+      <label class="field">Target GPA<input type="number" step="0.01" min="0" max="${Math.max(...Object.values(prefs.scale).filter(Number.isFinite))}" data-gpa-target value="3.5"></label>
+      <label class="field">Scope<select data-gpa-scope><option value="term">This semester</option><option value="overall">Overall</option></select></label>
+    </div>
+    <p class="card__hint">Select assignments to include. The same percentage is applied to every selected assignment; all other pending scores stay excluded. Uses course credits, letter cutoffs and your GPA scale.</p>
+    ${eligible.length ? `<div class="row"><button type="button" class="btn-plain" data-gpa-all>select all</button><button type="button" class="btn-plain" data-gpa-clear>clear</button></div>
+      ${eligible.map(c => `<details open><summary>${esc(c.name)}</summary><div class="stack">${pendingGradeItems(c).map(it => `<label><input type="checkbox" data-gpa-course="${esc(c.id)}" data-gpa-item="${esc(it.id)}"> ${esc(it.name)} (${esc(String(it.possible))} pts)</label>`).join('')}</div></details>`).join('')}
+      <button type="button" class="btn-sketch btn-sketch--go" data-gpa-calc>Calculate</button>` : '<p>No pending scores to plan. Add future exams or assignments in your gradebook first.</p>'}
+    <div data-gpa-result aria-live="polite"></div>`;
+  openSheet('Target GPA planner', html, sheet => {
+    const out = sheet.querySelector('[data-gpa-result]');
+    sheet.addEventListener('input', () => { out.textContent = ''; });
+    sheet.addEventListener('click', e => {
+      const t = e.target;
+      if (t.closest('[data-gpa-all], [data-gpa-clear]')) {
+        const checked = Boolean(t.closest('[data-gpa-all]'));
+        sheet.querySelectorAll('[data-gpa-item]').forEach(el => { el.checked = checked; });
+        out.textContent = ''; return;
+      }
+      if (!t.closest('[data-gpa-calc]')) return;
+      const targetEl = sheet.querySelector('[data-gpa-target]');
+      const target = Number(targetEl.value);
+      if (!targetEl.value || !targetEl.checkValidity()) { out.textContent = 'Enter a valid target GPA.'; return; }
+      const selected = Object.create(null);
+      sheet.querySelectorAll('[data-gpa-item]:checked').forEach(el => (selected[el.dataset.gpaCourse] ??= []).push(el.dataset.gpaItem));
+      const scope = sheet.querySelector('[data-gpa-scope]').value;
+      const r = gpaScoreNeeded(courses, selected, target, prefs.scale, scope === 'overall' ? history : {});
+      if (!r) { out.textContent = 'Choose at least one pending assignment.'; return; }
+      out.innerHTML = `<p class="need-answer">${r.impossible ? 'Target not reachable with the selected work at 0–100%.' : r.already ? 'Your target is reachable even with 0% on each selected assignment.' : 'You need <b>' + r.need + '%</b> on each selected assignment.'}</p>
+        <p class="card__hint">GPA at 0%: ${fmtGpa(r.low)} · At 100%: ${fmtGpa(r.high)}${r.impossible ? '' : ' · Projected: ' + fmtGpa(r.projected)}</p>
+        ${r.courses ? `<ul class="plain-list">${r.courses.map(c => `<li>${esc(c.name)}: ${fmtPct(c.pct)} ${esc(c.letter)}</li>`).join('')}</ul>` : ''}
+        <p class="card__hint">Courses without a projected grade are not counted. Results are estimates, not saved grades.</p>`;
+    });
+  });
 }
 
 async function openGpaSheet() {
@@ -472,6 +522,7 @@ export async function renderStudy(root) {
     if (t.closest('[data-settings]')) return openStudySettings();
     if (t.closest('[data-search]')) return openSearchSheet();
     if (t.closest('[data-gpa-settings]')) return openGpaSheet();
+    if (t.closest('[data-gpa-plan]')) return openGpaPlan();
     const coursePage = t.closest('[data-course-page]');
     if (coursePage) return openCourse(coursePage.dataset.coursePage);
     const scoreBtn = t.closest('[data-score-task]');

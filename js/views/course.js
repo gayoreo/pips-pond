@@ -1,12 +1,12 @@
 // One course's page: current grade and letter, grade categories and scores, extra credit,
 // "what do I need", scores waiting to be entered, plus the course's class times, upcoming work and decks.
 import {
-  getStudy, saveGrading, saveGradeItem, deleteGradeItem, saveExtra, deleteExtra, needsScore, skipScore,
+  getStudy, saveGrading, saveGradeItem, deleteGradeItem, deleteGradeItems, restoreGradeItems, saveExtra, deleteExtra, needsScore, skipScore,
   liveTasks, dueLabel, timeRange,
 } from '../data/study.js';
 import { getDecks, dueCards } from '../data/decks.js';
 import {
-  courseGrade, gradingOf, scoreNeeded, letterFor, fmtPct, starterGrading, SCALE_PM, SCALE_PLAIN,
+  courseGrade, gradingOf, scoreNeeded, pendingGradeItems, letterFor, fmtPct, starterGrading, SCALE_PM, SCALE_PLAIN,
 } from '../core/grades.js';
 import { todayKey } from '../core/dates.js';
 import { esc } from '../ui/dom.js';
@@ -21,12 +21,14 @@ import { openGradeImport } from './gradeImport.js';
 const COURSE_KEY = 'course:id';
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MEET_LABEL = { class: 'Class', lab: 'Lab', office: 'Office hours', ta: 'TA hours' };
-const state = { target: '', item: '' }; // "what do I need" picks, remembered while the page is open
+const state = { target: '', needIds: null, selecting: false, selected: new Set() }; // "what do I need" picks, remembered while the page is open
 
 export function openCourse(id) {
   try { sessionStorage.setItem(COURSE_KEY, id); } catch { /* ignore */ }
   state.target = '';
-  state.item = '';
+  state.needIds = null;
+  state.selecting = false;
+  state.selected.clear();
   location.hash = '#/course';
 }
 const courseId = () => { try { return sessionStorage.getItem(COURSE_KEY) || ''; } catch { return ''; } };
@@ -73,7 +75,8 @@ export async function renderCourse(root) {
   const waiting = needsScore(s).filter((t) => t.courseId === course.id);
   const upcoming = liveTasks(s).filter((t) => t.courseId === course.id && !t.done).sort((a, b) => a.due.localeCompare(b.due)).slice(0, 5);
   const decks = getDecks().filter((d) => d.courseId === course.id);
-  const pending = items.filter((it) => (it.status === 'pending' || num(it.earned) === null) && it.status !== 'excused' && num(it.possible) > 0);
+  const pending = pendingGradeItems(course);
+  state.selected = new Set([...state.selected].filter(id => items.some(it => it.id === id)));
   const scale = [...(g.scale?.length ? g.scale : SCALE_PM)].sort((a, b) => b.min - a.min);
 
   const catPct = (p) => (p === null || p === undefined ? '--' : fmtPct(Math.round(p * 10) / 10));
@@ -95,9 +98,10 @@ export async function renderCourse(root) {
         <h2 class="card__title">${esc(c.name)} ${tags ? `<span class="muted">${tags}</span>` : ''}</h2>
         <span class="grade-cat__pct">${catPct(ci.pct)}</span>
       </div>
+      ${state.selecting && list.length ? `<button type="button" class="btn-plain" data-select-cat="${esc(c.id)}">select / clear category</button>` : ''}
       ${list.length ? `<ul class="grade-items">${list.map((it) => `
-        <li><button type="button" data-item="${esc(it.id)}" class="${it.status === 'excused' ? 'is-excused' : ''}${r.dropped.includes(it.id) ? ' is-dropped' : ''}">
-          <span class="grade-items__name">${esc(it.name)}${it.isFinal ? ' <span class="muted">final</span>' : ''}${r.dropped.includes(it.id) ? ' <span class="muted">dropped</span>' : ''}</span>
+        <li><button type="button" data-item="${esc(it.id)}" ${state.selecting ? 'aria-pressed="' + state.selected.has(it.id) + '"' : ''} class="${it.status === 'excused' ? 'is-excused' : ''}${r.dropped.includes(it.id) ? ' is-dropped' : ''}">
+          <span class="grade-items__name">${state.selecting ? (state.selected.has(it.id) ? '☑ ' : '☐ ') : ''}${esc(it.name)}${it.isFinal ? ' <span class="muted">final</span>' : ''}${r.dropped.includes(it.id) ? ' <span class="muted">dropped</span>' : ''}</span>
           <span class="grade-items__score">${esc(scoreText(it))}</span>
           <span class="grade-items__pct">${itemPct(it)}</span>
         </button></li>`).join('')}</ul>` : '<p class="card__hint">Nothing here yet.</p>'}
@@ -119,22 +123,27 @@ export async function renderCourse(root) {
   if (pending.length && !g.passFail) {
     const target = state.target
       || (scale.some((x) => x.letter === result.letter && x.min > 0) ? result.letter : scale[0].letter);
-    const item = pending.find((it) => it.id === state.item) ?? pending.find((it) => it.isFinal) ?? pending[pending.length - 1];
-    const min = scale.find((x) => x.letter === target)?.min ?? 90;
-    const r = scoreNeeded(course, item.id, min);
-    const answer = !r ? '' : r.already ? `You’ll get at least a ${esc(target)} even with a 0 on ${esc(item.name)}.`
-      : r.impossible ? `A ${esc(target)} is out of reach on ${esc(item.name)} alone${r.need ? ` (it would take ${r.need}%)` : ''}.`
-      : `You need <b>${r.need}%</b> on ${esc(item.name)} to get a ${esc(target)}.`;
+    if (state.needIds === null) state.needIds = [ (pending.find(it => it.isFinal) ?? pending[pending.length - 1]).id ];
+    const chosen = pending.filter(it => state.needIds.includes(it.id));
+    const min = scale.find(x => x.letter === target)?.min ?? 90;
+    const r = scoreNeeded(course, chosen.map(it => it.id), min);
+    const answer = !r ? 'Select at least one assignment.' : r.already ? `You can reach a ${esc(target)} even with 0% on every selected assignment.`
+      : r.impossible ? `A ${esc(target)} is out of reach with the selected assignments alone at 0–100%.`
+      : `You need <b>${r.need}%</b> on each selected assignment to get a ${esc(target)}.`;
     need = `
     <section class="card">
       <h2 class="card__title">What do I need?</h2>
-      <div class="grid-2">
-        <label class="field">For a<select data-target>${scale.filter((x) => x.min > 0).map((x) => `<option${x.letter === target ? ' selected' : ''}>${esc(x.letter)}</option>`).join('')}</select></label>
-        <label class="field">On<select data-need-item>${pending.map((it) => `<option value="${esc(it.id)}"${it.id === item.id ? ' selected' : ''}>${esc(it.name)}</option>`).join('')}</select></label>
-      </div>
+      <label class="field">For a<select data-target>${scale.filter(x => x.min > 0).map(x => `<option${x.letter === target ? ' selected' : ''}>${esc(x.letter)}</option>`).join('')}</select></label>
+      <details ${pending.length <= 8 ? 'open' : ''}>
+        <summary>Assignments (${chosen.length} selected)</summary>
+        <div class="row"><button type="button" class="btn-plain" data-need-all>select all</button><button type="button" class="btn-plain" data-need-none>clear</button></div>
+        <div class="stack">${pending.map(it => `<label><input type="checkbox" data-need-item="${esc(it.id)}"${state.needIds.includes(it.id) ? ' checked' : ''}> ${esc(it.name)} (${num(it.possible)} pts)</label>`).join('')}</div>
+      </details>
       <p class="need-answer">${answer}</p>
-      <p class="card__hint">Uses everything graded so far. Add upcoming exams as “not graded yet” to plan for them.</p>
+      ${r ? `<p class="card__hint">At 0%: ${fmtPct(r.low)} · At 100%: ${fmtPct(r.high)}</p>` : ''}
+      <p class="card__hint">Assumes the same percentage on each selected assignment. Uses all graded work; unselected pending work stays excluded. Planning never saves scores.</p>
     </section>`;
+
   }
 
   const meets = course.meetings ?? [];
@@ -170,6 +179,9 @@ export async function renderCourse(root) {
 
     ${g.categories.length ? `
       ${need}
+      ${items.length ? `<section class="card"><div class="row">
+        ${state.selecting ? `<span>${state.selected.size} selected</span><button type="button" class="btn-plain" data-grade-select-all>select all</button><button type="button" class="btn-plain" data-grade-select-cancel>cancel</button><button type="button" class="btn-plain btn-plain--danger" data-grade-delete${state.selected.size ? '' : ' disabled'}>delete selected</button>` : '<button type="button" class="btn-plain" data-grade-select>select multiple scores</button>'}
+      </div></section>` : ''}
       ${result.groups.filter((gr) => gr.weight > 0 || gr.cats.length).map(groupSection).join('')}
       <section class="card">
         <h2 class="card__title">Extra credit on the course</h2>
@@ -206,7 +218,14 @@ export async function renderCourse(root) {
   const page = root.querySelector('.course-page');
   page.addEventListener('change', (e) => {
     if (e.target.matches('[data-target]')) { state.target = e.target.value; renderCourse(root); }
-    if (e.target.matches('[data-need-item]')) { state.item = e.target.value; renderCourse(root); }
+    if (e.target.matches('[data-need-item]')) {
+      const ids = new Set(state.needIds ?? []);
+      if (e.target.checked) ids.add(e.target.dataset.needItem); else ids.delete(e.target.dataset.needItem);
+      state.needIds = [...ids];
+      const wasOpen = e.target.closest('details')?.open;
+      renderCourse(root);
+      if (wasOpen) { const d = root.querySelector('[data-need-all]')?.closest('details'); if (d) d.open = true; }
+    }
   });
   page.addEventListener('click', (e) => {
     const t = e.target;
@@ -214,6 +233,30 @@ export async function renderCourse(root) {
     if (t.closest('[data-edit-course]')) return beginCourseSetup(course.id);
     if (t.closest('[data-grading]')) return openGradingSheet(course);
     if (t.closest('[data-import-grades]')) return openGradeImport(course);
+    if (t.closest('[data-need-all], [data-need-none]')) {
+      state.needIds = t.closest('[data-need-all]') ? pending.map(it => it.id) : [];
+      renderCourse(root);
+      const d = root.querySelector('[data-need-all]')?.closest('details'); if (d) d.open = true;
+      return;
+    }
+    if (t.closest('[data-grade-select]')) { state.selecting = true; state.selected.clear(); return renderCourse(root); }
+    if (t.closest('[data-grade-select-cancel]')) { state.selecting = false; state.selected.clear(); return renderCourse(root); }
+    if (t.closest('[data-grade-select-all]')) { state.selected = new Set(items.map(it => it.id)); return renderCourse(root); }
+    const cat = t.closest('[data-select-cat]');
+    if (cat) {
+      const ids = items.filter(it => it.catId === cat.dataset.selectCat).map(it => it.id);
+      const all = ids.every(id => state.selected.has(id));
+      for (const id of ids) { if (all) state.selected.delete(id); else state.selected.add(id); }
+      return renderCourse(root);
+    }
+    if (t.closest('[data-grade-delete]') && state.selected.size) {
+      if (!confirm(`Delete ${state.selected.size} selected scores? Planner tasks will not be deleted.`)) return;
+      const ids = [...state.selected];
+      state.selecting = false; state.selected.clear();
+      const removed = deleteGradeItems(course.id, ids);
+      renderCourse(root);
+      return toast(`Deleted ${removed.length} scores.`, { undo: () => restoreGradeItems(course.id, removed) });
+    }
     const tpl = t.closest('[data-template]');
     if (tpl) {
       if (compExam && compFinal && (compFinal === compExam || compFinal === compQuiz
@@ -227,6 +270,11 @@ export async function renderCourse(root) {
     const add = t.closest('[data-add-item]');
     if (add) return openItemSheet(course, { catId: add.dataset.addItem });
     const item = t.closest('[data-item]');
+    if (item && state.selecting) {
+      const id = item.dataset.item;
+      if (state.selected.has(id)) state.selected.delete(id); else state.selected.add(id);
+      return renderCourse(root);
+    }
     if (item) return openItemSheet(course, items.find((x) => x.id === item.dataset.item));
     const sc = t.closest('[data-score-task]');
     if (sc) return scoreTask(course, s.tasks.find((x) => x.id === sc.dataset.scoreTask));

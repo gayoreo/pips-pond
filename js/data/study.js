@@ -54,7 +54,7 @@ function forSemester(s, data) {
   const known = new Set([cur, ...(data.archive ?? []).map((a) => a.settings?.key).filter(Boolean)]);
   const mine = (c) => !c.semKey || c.semKey === cur || !known.has(c.semKey);
   const hidden = new Set(s.courses.filter((c) => !mine(c)).map((c) => c.id));
-  return { ...s, courses: s.courses.filter(mine), tasks: s.tasks.filter((t) => !hidden.has(t.courseId)), allCourses: s.courses };
+  return { ...s, courses: s.courses.filter(mine), tasks: s.tasks.filter((t) => !hidden.has(t.courseId)), allCourses: s.courses, semesterRange: { start: data.settings?.start || '', end: data.settings?.end || '' } };
 }
 
 export const getStudy = () => { const data = readAll(); return forSemester(norm(data.study), data); };
@@ -138,7 +138,7 @@ export const saveCourse = ({ id, name, code = '', color, meetings = [], people =
   let course = id ? s.courses.find((c) => c.id === id) : null;
   const clean = meetings
     .filter((m) => m.days?.length && m.start)
-    .map((m) => ({ id: m.id || newId(), kind: MEETING_KINDS.includes(m.kind) ? m.kind : 'class', days: [...m.days].sort(), start: m.start, end: m.end || '', place: (m.place || '').trim() }));
+    .map((m) => ({ id: m.id || newId(), kind: MEETING_KINDS.includes(m.kind) ? m.kind : 'class', days: [...m.days].sort(), start: m.start, end: m.end || '', from: m.from || '', until: m.until || '', place: (m.place || '').trim() }));
   const who = {
     prof: (people.prof ?? '').trim(), profEmail: (people.profEmail ?? '').trim(),
     ta: (people.ta ?? '').trim(), taEmail: (people.taEmail ?? '').trim(),
@@ -221,9 +221,25 @@ export const saveGradeItem = (courseId, item) => change((s) => {
   return clean;
 });
 
-export const deleteGradeItem = (courseId, itemId) => change((s) => {
+export const deleteGradeItems = (courseId, itemIds) => change((s) => {
   const c = findCourse(s, courseId);
-  if (c) c.grades = (c.grades ?? []).filter((x) => x.id !== itemId);
+  if (!c) return [];
+  const ids = new Set(itemIds);
+  const removed = (c.grades ?? []).flatMap((item, index) => ids.has(item.id) ? [{ item, index }] : []);
+  c.grades = (c.grades ?? []).filter(x => !ids.has(x.id));
+  return removed;
+});
+export const deleteGradeItem = (courseId, itemId) => deleteGradeItems(courseId, [itemId]);
+
+export const restoreGradeItems = (courseId, removed) => change(s => {
+  const c = findCourse(s, courseId);
+  if (!c) return;
+  c.grades ??= [];
+  for (const {item, index} of removed) {
+    if (c.grades.some(x => x.id === item.id)) continue;
+    const restored = item.isFinal && c.grades.some(x => x.isFinal) ? {...item, isFinal: false} : item;
+    c.grades.splice(Math.min(index, c.grades.length), 0, restored);
+  }
 });
 
 export const saveExtra = (courseId, extra) => change((s) => {
@@ -445,7 +461,13 @@ export function ensureSeries() {
 export function meetingsOn(s, day) {
   const dow = dayOfWeek(day);
   const out = [];
-  for (const course of s.courses) for (const m of course.meetings ?? []) if (m.days.includes(dow)) out.push({ course, meeting: m });
+  const { start, end } = s.semesterRange ?? {};
+  for (const course of s.courses) for (const m of course.meetings ?? []) {
+    const from = m.from || start;
+    const until = m.until || end;
+    if (from && day < from || until && day > until) continue;
+    if (m.days.includes(dow)) out.push({ course, meeting: m });
+  }
   return out.sort((a, b) => a.meeting.start.localeCompare(b.meeting.start));
 }
 

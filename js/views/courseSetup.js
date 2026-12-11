@@ -80,6 +80,11 @@ function meetingRows(kind) {
         <label class="field">Starts<input type="time" data-f="start" value="${esc(m.start)}"></label>
         <label class="field">Ends<input type="time" data-f="end" value="${esc(m.end)}"></label>
       </div>
+      <div class="grid-2">
+        <label class="field">First date (optional)<input type="date" data-f="from" value="${esc(m.from || '')}"></label>
+        <label class="field">Last date (optional)<input type="date" data-f="until" value="${esc(m.until || '')}"></label>
+      </div>
+      <p class="card__hint">Blank dates use the semester start and end. Set the last day of classes if it is earlier than the semester end.</p>
       <label class="field"><span class="field__label">${kind === 'office' || kind === 'ta' ? 'Office' : 'Where'} <span class="muted">(optional)</span></span><input data-f="place" maxlength="60" value="${esc(m.place)}" placeholder="${kind === 'lab' ? 'Science 210' : kind === 'office' ? 'Votey 305' : kind === 'ta' ? 'Lab 112' : 'Room 104'}"></label>
       <button type="button" class="btn-plain btn-plain--danger" data-remove-meeting="${i}">remove</button>
     </section>`).join('');
@@ -213,6 +218,7 @@ function problem() {
       return 'Each row needs at least one day and a start time (or remove the row).';
     }
     if (mine.some((m) => m.end && m.start && m.end <= m.start)) return 'An end time is before its start time.';
+    if (mine.some(m => m.from && m.until && m.from > m.until)) return 'A meeting’s last date is before its first date.';
   }
   if (name === 'exams') {
     const bad = w.exams.find((x) => x.title.trim() && !x.due);

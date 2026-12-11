@@ -207,18 +207,59 @@ export function letterFor(pct, g) {
   return (scale.find((s) => pct >= s.min) ?? scale[scale.length - 1]).letter;
 }
 
-// Score needed on one not-yet-graded item to reach `target` percent.
-export function scoreNeeded(course, itemId, target) {
-  const it = (course.grades ?? []).find((x) => x.id === itemId);
-  const possible = num(it?.possible);
-  if (!possible) return null;
-  const at = (pct) => courseGrade(course, { [itemId]: (pct / 100) * possible }).pct ?? 0;
-  if (at(0) >= target) return { already: true };
-  if (at(150) < target) return { impossible: true };
-  let lo = 0, hi = 150;
-  for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (at(mid) >= target) hi = mid; else lo = mid; }
-  const need = Math.ceil(hi * 10) / 10;
-  return need > 100 ? { impossible: true, need } : { need };
+// Pending scores can be planned together without modifying the saved course.
+export const pendingGradeItems = (course) => (course.grades ?? []).filter(it =>
+  it.status !== 'excused' && (it.status === 'pending' || num(it.earned) === null) &&
+  Number.isFinite(num(it.possible)) && num(it.possible) > 0);
+
+function selectedPending(course, ids) {
+  const wanted = new Set(Array.isArray(ids) ? ids : [ids]);
+  return pendingGradeItems(course).filter(it => wanted.has(it.id));
+}
+function overridesAt(items, pct) {
+  return Object.fromEntries(items.map(it => [it.id, pct * num(it.possible) / 100]));
+}
+
+// Search tenths of a percent, including endpoints. Drop-lowest rules can change which
+// scores count, so do not assume a continuous or strictly monotonic grade function.
+function findRequired(at, target) {
+  const low = at(0), high = at(100);
+  for (let i = 0; i <= 1000; i++) {
+    const need = i / 10;
+    const value = i === 0 ? low : i === 1000 ? high : at(need);
+    if (value !== null && Number.isFinite(value) && value + 1e-10 >= target)
+      return { need, already: i === 0, low, high, projected: value };
+  }
+  return { impossible: true, low, high };
+}
+
+// The same percentage on every selected pending item; unselected items stay ungraded.
+export function scoreNeeded(course, itemIds, target) {
+  const items = selectedPending(course, itemIds);
+  if (!items.length || !Number.isFinite(target)) return null;
+  return findRequired(pct => courseGrade(course, overridesAt(items, pct)).pct, target);
+}
+
+// Credit-weighted GPA using the configured letter scale, with optional historical points.
+export function gpaScoreNeeded(courses, selections, target, scale = DEFAULT_GPA_SCALE, history = {}) {
+  if (!Number.isFinite(target) || target < 0) return null;
+  const plans = courses.map(course => ({
+    course, items: gradingOf(course).passFail ? [] : selectedPending(course, selections[course.id] ?? []),
+    current: courseGrade(course).pct,
+  }));
+  if (!plans.some(p => p.items.length)) return null;
+  const evaluate = pct => {
+    const rows = plans.map(({course, items, current}) => ({
+      course, pct: items.length ? courseGrade(course, overridesAt(items, pct)).pct : current,
+    }));
+    const term = gpaOf(rows, scale);
+    const credits = term.credits + (history.credits || 0);
+    return { gpa: credits ? (term.points + (history.points || 0)) / credits : null, rows };
+  };
+  const result = findRequired(pct => evaluate(pct).gpa, target);
+  if (!result.impossible) result.courses = evaluate(result.need).rows.map(({course, pct}) =>
+    ({id: course.id, name: course.name, pct, letter: letterFor(pct, gradingOf(course))}));
+  return result;
 }
 
 // { gpa, credits } over a list of { course, pct } (pass/fail and courses without a grade yet are skipped).
